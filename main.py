@@ -37,6 +37,10 @@ PAGE_SIZE = 10
 # WAHIS 신규 Report 탐색 최대 페이지 수
 MAX_PAGES = 20
 
+# 신규 탐색 종료 후 과거 누락분 확인을 위해 추가로 탐색할 페이지 수
+# (매 실행마다 너무 많은 페이지를 훑지 않도록 소량씩 점진 백필)
+BACKFILL_PAGES_PER_RUN = 5
+
 
 # ---------------------------------------------------------
 # 상세정보 API 재시도 설정
@@ -486,7 +490,6 @@ def recover_unsent_slack_alerts():
     return success_count, fail_count
 
 
-
 def main():
 
     if ntfy_notifier.enabled():
@@ -534,6 +537,13 @@ def main():
 
     slack_success_count = 0
     slack_fail_count = 0
+
+    backfill_checked = 0
+    backfill_found_count = 0
+    backfill_detail_success_count = 0
+    backfill_detail_fail_count = 0
+
+    reached_no_new_page = False
 
     while (
         page_number
@@ -628,7 +638,7 @@ def main():
         )
 
         # -------------------------------------------------
-        # 현재 페이지가 전부 기존 데이터라면 종료
+        # 현재 페이지가 전부 기존 데이터면 신규 탐색 중단 후 백필 전환
         # -------------------------------------------------
 
         if not page_new_events:
@@ -642,10 +652,12 @@ def main():
             )
 
             print(
-                "이전 데이터 조회를 "
-                "종료합니다."
+                "신규 리포트 탐색을 종료하고 "
+                "과거 누락분 확인으로 전환합니다."
             )
 
+            reached_no_new_page = True
+            page_number += 1
             break
 
         # -------------------------------------------------
@@ -753,6 +765,87 @@ def main():
         )
 
     # =====================================================
+    # 3. 과거 누락 리포트 점진 백필
+    # =====================================================
+
+    if reached_no_new_page and BACKFILL_PAGES_PER_RUN > 0:
+
+        print()
+        print("=" * 50)
+        print(
+            f"과거 누락 리포트 확인 "
+            f"(최대 {BACKFILL_PAGES_PER_RUN}페이지)"
+        )
+        print("=" * 50)
+
+        for _ in range(BACKFILL_PAGES_PER_RUN):
+
+            print()
+            print(f"{page_number + 1} 페이지(백필) 확인 중...")
+
+            data = ERRORS.call(
+                'WAHIS 백필 목록 API 조회',
+                get_events,
+                page_number=page_number,
+                page_size=PAGE_SIZE,
+                error_context={'page': page_number + 1, 'mode': 'backfill'},
+            )
+
+            events = data.get("list", [])
+
+            if not events:
+                print("백필할 추가 리포트가 없습니다.")
+                break
+
+            backfill_checked += len(events)
+            report_ids = [event["reportId"] for event in events]
+
+            existing_ids = ERRORS.call(
+                '백필 기존 리포트 DB 조회',
+                get_existing_report_ids,
+                report_ids,
+                error_context={'page': page_number + 1, 'mode': 'backfill'},
+            )
+
+            missing_events = [
+                event
+                for event in events
+                if event["reportId"] not in existing_ids
+            ]
+
+            print(f"→ {len(events)}건 중 누락 {len(missing_events)}건 발견")
+
+            for event in missing_events:
+                report_id = event["reportId"]
+                backfill_found_count += 1
+
+                print(
+                    f"누락 리포트 발견: report_id={report_id} "
+                    f"({event.get('country')} / {event.get('disease')})"
+                )
+
+                ERRORS.call(
+                    '누락 리포트 기본정보 DB 저장',
+                    insert_disease_report,
+                    event,
+                    error_context={
+                        'report_id': report_id,
+                        'country': event.get('country'),
+                        'disease': event.get('disease'),
+                        'mode': 'backfill',
+                    },
+                )
+
+                if load_report_detail(report_id):
+                    backfill_detail_success_count += 1
+                else:
+                    backfill_detail_fail_count += 1
+
+                time.sleep(0.5)
+
+            page_number += 1
+
+    # =====================================================
     # 최종 결과
     # =====================================================
 
@@ -826,6 +919,12 @@ def main():
         f"Slack 재전송 실패: "
         f"{slack_recovery_fail_count}건"
     )
+
+    print()
+    print(f"백필 확인: {backfill_checked}건")
+    print(f"백필 누락 수집: {backfill_found_count}건")
+    print(f"백필 상세정보 적재 성공: {backfill_detail_success_count}건")
+    print(f"백필 상세정보 적재 실패: {backfill_detail_fail_count}건")
 
 
 if __name__ == "__main__":
